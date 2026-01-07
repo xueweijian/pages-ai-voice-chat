@@ -1,0 +1,281 @@
+@startuml
+title WebSocket Real-time Voice Conversation System Architecture with VAD & Auto-Reconnect
+
+actor User
+
+box "Browser (client.js + audio-processor.js)" #LightBlue
+  participant "AudioWorklet\nResample + VAD + Noise Reduction\n48k→16k, 40ms framing" as Worklet
+  participant "VoiceChat\nWebSocket Client" as WSClient
+  participant "Playback Scheduler\naudioQueue + scheduledSources" as Player
+  participant "Web Audio API\nAudio Decoding & Playback" as WebAudio
+end box
+
+box "EdgeOne Pages Functions (node-functions/)" #LightGreen
+  participant "WebSocket Handler\nwebsocket.ts" as Handler
+  participant "ASR Session\nasr/session.ts" as AsrMgr
+  participant "TTS Pipeline\ntts/utils.ts" as TtsMgr
+end box
+
+box "PagesAI SDK" #LightYellow
+  participant "ASR WebSocket\npagesAi.asr" as ASR
+  participant "LLM Complete\npagesAi.llm" as LLM
+  participant "TTS SSE\npagesAi.tts" as TTS
+end box
+
+== Initialization Phase ==
+User -> WSClient: Click to start conversation
+WSClient -> WSClient: setupAudio()\nInit AudioContext @ 48kHz
+WSClient -> Worklet: Create AudioWorkletNode\nwith VAD & noise reduction
+Worklet --> WSClient: Worklet ready
+WSClient -> Handler: WebSocket connection\n(ws://host/websocket)
+Handler --> WSClient: type: ready
+WSClient -> Handler: type: start\n{sampleRate: 16000,\nchunkMs: 40}
+Handler -> AsrMgr: createAsrSession()
+AsrMgr -> ASR: Create ASR WebSocket
+ASR --> AsrMgr: onopen
+AsrMgr --> Handler: ASR session ready
+Handler --> WSClient: type: asr_ready\n{voiceId, engine}
+WSClient -> WSClient: asrReady = true\nStart heartbeat (5s interval)
+
+== Audio Upstream Flow with VAD ==
+User -> Worklet: Speaking (48kHz PCM)
+Worklet -> Worklet: Linear downsampling\nTake 1 sample per 3
+Worklet -> Worklet: applyNoiseReduction()\nAdaptive noise gate +\nspectral subtraction
+Worklet -> Worklet: detectVoiceActivity()\nDual-window VAD
+note right
+  **VAD Windows:**
+  • Interrupt: 200ms for fast detection
+  • Stability: 400ms for voice end
+  • Threshold: 0.01 volume level
+end note
+
+alt Voice detected (avgVolume > vadThreshold)
+  Worklet -> WSClient: type: vad\nevent: voice_start
+  WSClient -> WSClient: handleVadEvent()
+  alt TTS is playing
+    WSClient -> WSClient: interruptPlayback()
+    WSClient -> Handler: type: interrupt_tts\n{reason: 'user_speaking'}
+    Handler -> Handler: ttsEpoch++\nabortController.abort()
+  end
+end
+
+Worklet -> WSClient: type: audio\nFloat32Array @ 16kHz\n640 samples (40ms)
+WSClient -> WSClient: float32ToInt16()
+alt WebSocket open AND asrReady
+  WSClient -> Handler: Binary PCM (Int16Array)
+else Not ready
+  WSClient -> WSClient: Skip packet (log warning)
+end
+
+Handler -> AsrMgr: sendAudio(Buffer)
+AsrMgr -> ASR: send(PCM binary)
+
+== ASR Recognition Flow ==
+ASR --> AsrMgr: onmessage\n{result: {slice_type}}
+note right
+  slice_type:
+  • 0 = Recognition start
+  • 1 = Recognizing (interim)
+  • 2 = Recognition end (final)
+end note
+AsrMgr -> AsrMgr: handleAsrMessage()\nextractText()
+AsrMgr --> Handler: Client forwarder callback
+Handler --> WSClient: type: transcript\n{text, isFinal, index,\nsliceType, startTime,\nendTime}
+WSClient -> WSClient: upsertTranscript()\nUpdate UI with timing
+
+alt slice_type === 2 (final)
+  Handler -> Handler: Deduplication check\nprocessedFinalKeys.has()
+  Handler -> Handler: Add to TTS queue\nttsQueue = ttsQueue.then(...)
+  Handler -> Handler: handleFinalTranscript()
+end
+
+== LLM Conversation Flow ==
+Handler -> LLM: complete([{role: 'user',\ncontent: text}])
+LLM --> Handler: AI response text
+Handler --> WSClient: type: ai_text\n{text: AI response}
+WSClient -> WSClient: ttsActive = true\nLog AI response
+
+== TTS Synthesis & Downstream Flow ==
+Handler -> Handler: synthesizeAndSendTts()\nRegister AbortController
+Handler -> TTS: synthesize(text,\n{signal: abortController.signal})
+TTS --> Handler: SSE event stream\n{Type: 'audio',\nAudio: base64,\nSampleRate, IsEnd}
+loop Each audio chunk
+  alt Epoch stale OR closed OR aborted
+    Handler -> Handler: Break loop\n(silent interruption)
+  end
+  Handler -> Handler: parseSseEvent()\nExtract: audioData, sampleRate, isEnd
+  Handler -> Handler: Buffer.from(base64)\npcm16ToFloat32()
+  Handler -> Handler: resampleFloat32()\n(24kHz → 16kHz)
+  Handler --> WSClient: ArrayBuffer\n(Float32 PCM binary)
+  WSClient -> Player: audioQueue.push()\nUpdate queue count
+  alt !isPlaying
+    WSClient -> Player: Start playAudioQueue()
+  end
+end
+Handler -> Handler: Release AbortController
+
+== Intelligent Playback Scheduling ==
+Player -> Player: playAudioQueue()\nisPlaying = true
+loop Queue processing
+  alt scheduledEndTime not initialized
+    Player -> Player: scheduledEndTime =\naudioContext.currentTime
+  end
+  
+  loop Process all queued chunks
+    alt abortPlayback
+      Player -> Player: Break processing
+    end
+    Player -> Player: audioQueue.shift()
+    Player -> WebAudio: decodeAudioData()\nCreate AudioBuffer @ 16kHz
+    Player -> WebAudio: createBufferSource()
+    Player -> WebAudio: source.start(scheduledEndTime)
+    Player -> Player: scheduledEndTime +=\nbuffer.duration
+    Player -> Player: scheduledSources.push(source)
+  end
+  
+  alt abortPlayback
+    Player -> Player: Break loop
+  end
+  
+  Player -> Player: Wait for remaining time\n(scheduledEndTime - currentTime)
+  
+  alt Queue empty OR aborted
+    Player -> Player: Exit loop
+  end
+end
+
+Player -> Player: isPlaying = false\nttsActive = false\nClear scheduledSources
+Player -> WSClient: Update UI\n(completed or interrupted)
+
+== Voice Interruption Handling ==
+User -> WSClient: User speaks during playback
+WSClient -> WSClient: VAD detects voice_start
+WSClient -> WSClient: interruptPlayback()
+WSClient -> WSClient: abortPlayback = true\naudioQueue.clear()
+loop All scheduledSources
+  WSClient -> WebAudio: source.stop()
+end
+WSClient -> WSClient: scheduledEndTime = 0
+WSClient -> Handler: type: interrupt_tts\n{reason: 'user_speaking'}
+Handler -> Handler: interruptTts()\nttsEpoch++\nabortController.abort()
+Handler -> TtsMgr: Terminate TTS stream
+
+== Auto-Reconnection Flow ==
+Handler --> WSClient: onclose/onerror
+WSClient -> WSClient: interruptPlayback()\nClear queue silently
+WSClient -> WSClient: stopHeartbeat()
+alt !stopping
+  WSClient -> WSClient: scheduleReconnect()\nreconnectAttempts++
+  note right
+    **Exponential Backoff:**
+    • Attempt 1: 1s delay
+    • Attempt 2: 2s delay
+    • Attempt 3: 4s delay
+    • Attempt 4: 8s delay
+    • Attempt 5+: 10s delay (max)
+  end note
+  WSClient -> WSClient: Wait for delay
+  WSClient -> Handler: setupWebSocket()\nRe-establish connection
+  Handler --> WSClient: onopen (silent)
+  WSClient -> WSClient: reconnectAttempts = 0
+  WSClient -> Handler: type: start\n(resume session)
+end
+
+== Heartbeat Keep-alive ==
+loop Every 5 seconds
+  WSClient -> Handler: type: heartbeat
+  Handler --> WSClient: type: heartbeat
+end
+
+note over Handler
+  **Core Responsibilities:**
+  • Manage ASR session lifecycle
+  • Forward audio stream to ASR
+  • Invoke LLM after final recognition
+  • Schedule TTS synthesis with epoch tracking
+  • Audio resampling (24k→16k)
+  • TTS queue management & interruption control
+  • Heartbeat response & error handling
+  • Deduplication (processedFinalKeys)
+  • AbortController orchestration
+end note
+
+note over WSClient
+  **Upstream Messages:**
+  • start: Initialize {sampleRate, chunkMs}
+  • audio: Binary PCM data (Int16)
+  • interrupt_tts: Interrupt playback only
+  • interrupt: End ASR + interrupt TTS
+  • heartbeat: Keep-alive ping
+  
+  **Downstream Messages:**
+  • ready: WebSocket ready
+  • asr_ready: ASR session established
+  • transcript: Transcription result with timing
+  • ai_text: AI response text
+  • ArrayBuffer: TTS audio binary stream
+  • tts_interrupted: Server-side interruption
+  • asr_closed: ASR session closed
+  • error: Error message
+  
+  **Features:**
+  • Auto-reconnect with exponential backoff
+  • VAD-based playback interruption
+  • Batch audio scheduling
+  • Silent error recovery
+end note
+
+note over Worklet
+  **AudioWorklet Parameters:**
+  • Input sample rate: 48000 Hz
+  • Target sample rate: 16000 Hz
+  • Downsampling ratio: 3:1
+  • Chunk size: 40 ms = 640 samples
+  • Resampling: Linear sampling
+  
+  **VAD Configuration:**
+  • VAD threshold: 0.01
+  • Interrupt window: 200 ms
+  • Stability window: 400 ms
+  • Dual-window detection
+  
+  **Noise Reduction:**
+  • Adaptive noise gate: 0.005
+  • Noise estimation: 500ms, 10th percentile
+  • Spectral subtraction
+  • Soft attenuation curve
+  • Exponential smoothing (α=0.95)
+end note
+
+note over TtsMgr
+  **TTS Audio Processing:**
+  • Input: base64 encoded PCM16
+  • Decode: Buffer.from(base64)
+  • Convert: pcm16ToFloat32()
+  • Resample: Dynamic rate → 16kHz
+    (linear interpolation)
+  • Output: Float32Array
+  • Interruption: AbortSignal support
+end note
+
+note over AsrMgr
+  **ASR Session Management:**
+  • Connection state tracking
+  • Audio queue buffering (pre-connection)
+  • Message parsing & forwarding
+  • Transcript deduplication
+  • Session closure & cleanup
+  • Error propagation to client
+end note
+
+note over Player
+  **Playback Scheduler Features:**
+  • Pre-scheduled buffering
+  • Batch source scheduling
+  • Gapless playback
+  • Instant interruption support
+  • Scheduled time tracking
+  • Source lifecycle management
+end note
+
+@enduml

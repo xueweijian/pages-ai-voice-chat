@@ -1,0 +1,10 @@
+node_modules
+.edgeone
+dist
+platform-dist
+
+# Tencent Cloud EdgeOne
+.env
+.edgeone/*
+!.edgeone/project.json
+.tef_dist/*

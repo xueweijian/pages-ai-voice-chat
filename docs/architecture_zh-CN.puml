@@ -1,0 +1,281 @@
+@startuml
+title WebSocket 实时语音对话系统架构（含 VAD 与自动重连）
+
+actor User
+
+box "浏览器 (client.js + audio-processor.js)" #LightBlue
+  participant "AudioWorklet\n重采样 + VAD + 降噪\n48k→16k, 40ms分帧" as Worklet
+  participant "VoiceChat\nWebSocket客户端" as WSClient
+  participant "播放调度器\naudioQueue + scheduledSources" as Player
+  participant "Web Audio API\n音频解码播放" as WebAudio
+end box
+
+box "EdgeOne Pages Functions (node-functions/)" #LightGreen
+  participant "WebSocket Handler\nwebsocket.ts" as Handler
+  participant "ASR Session\nasr/session.ts" as AsrMgr
+  participant "TTS Pipeline\ntts/utils.ts" as TtsMgr
+end box
+
+box "PagesAI SDK" #LightYellow
+  participant "ASR WebSocket\npagesAi.asr" as ASR
+  participant "LLM Complete\npagesAi.llm" as LLM
+  participant "TTS SSE\npagesAi.tts" as TTS
+end box
+
+== 初始化阶段 ==
+User -> WSClient: 点击开始对话
+WSClient -> WSClient: setupAudio()\n初始化 AudioContext @ 48kHz
+WSClient -> Worklet: 创建 AudioWorkletNode\n配置 VAD 与降噪参数
+Worklet --> WSClient: Worklet 就绪
+WSClient -> Handler: WebSocket 连接\n(ws://host/websocket)
+Handler --> WSClient: type: ready
+WSClient -> Handler: type: start\n{sampleRate: 16000,\nchunkMs: 40}
+Handler -> AsrMgr: createAsrSession()
+AsrMgr -> ASR: 创建 ASR WebSocket
+ASR --> AsrMgr: onopen
+AsrMgr --> Handler: ASR会话就绪
+Handler --> WSClient: type: asr_ready\n{voiceId, engine}
+WSClient -> WSClient: asrReady = true\n启动心跳 (5s 间隔)
+
+== 带 VAD 的语音上行流程 ==
+User -> Worklet: 说话 (48kHz PCM)
+Worklet -> Worklet: 线性降采样\n每3个样本取1个
+Worklet -> Worklet: applyNoiseReduction()\n自适应噪声门限 +\n频谱减法
+Worklet -> Worklet: detectVoiceActivity()\n双窗口 VAD
+note right
+  **VAD 窗口:**
+  • 中断窗口: 200ms 快速检测
+  • 稳定窗口: 400ms 语音结束
+  • 阈值: 0.01 音量级别
+end note
+
+alt 检测到语音 (avgVolume > vadThreshold)
+  Worklet -> WSClient: type: vad\nevent: voice_start
+  WSClient -> WSClient: handleVadEvent()
+  alt TTS 正在播放
+    WSClient -> WSClient: interruptPlayback()
+    WSClient -> Handler: type: interrupt_tts\n{reason: 'user_speaking'}
+    Handler -> Handler: ttsEpoch++\nabortController.abort()
+  end
+end
+
+Worklet -> WSClient: type: audio\nFloat32Array @ 16kHz\n640 samples (40ms)
+WSClient -> WSClient: float32ToInt16()
+alt WebSocket 开启 AND asrReady
+  WSClient -> Handler: 二进制 PCM (Int16Array)
+else 未就绪
+  WSClient -> WSClient: 跳过数据包 (记录警告)
+end
+
+Handler -> AsrMgr: sendAudio(Buffer)
+AsrMgr -> ASR: send(PCM binary)
+
+== ASR 识别流程 ==
+ASR --> AsrMgr: onmessage\n{result: {slice_type}}
+note right
+  slice_type:
+  • 0 = 开始识别
+  • 1 = 识别中 (临时)
+  • 2 = 识别结束 (稳态)
+end note
+AsrMgr -> AsrMgr: handleAsrMessage()\nextractText()
+AsrMgr --> Handler: 客户端转发器回调
+Handler --> WSClient: type: transcript\n{text, isFinal, index,\nsliceType, startTime,\nendTime}
+WSClient -> WSClient: upsertTranscript()\n更新 UI 显示时间戳
+
+alt slice_type === 2 (稳态)
+  Handler -> Handler: 防重检查\nprocessedFinalKeys.has()
+  Handler -> Handler: 加入 TTS 队列\nttsQueue = ttsQueue.then(...)
+  Handler -> Handler: handleFinalTranscript()
+end
+
+== LLM 对话流程 ==
+Handler -> LLM: complete([{role: 'user',\ncontent: text}])
+LLM --> Handler: AI回复文本
+Handler --> WSClient: type: ai_text\n{text: AI回复}
+WSClient -> WSClient: ttsActive = true\n记录 AI 回复
+
+== TTS 合成与下行流程 ==
+Handler -> Handler: synthesizeAndSendTts()\n注册 AbortController
+Handler -> TTS: synthesize(text,\n{signal: abortController.signal})
+TTS --> Handler: SSE 事件流\n{Type: 'audio',\nAudio: base64,\nSampleRate, IsEnd}
+loop 每个音频块
+  alt Epoch 过期 OR 已关闭 OR 已中止
+    Handler -> Handler: 跳出循环\n(静默中断)
+  end
+  Handler -> Handler: parseSseEvent()\n提取: audioData, sampleRate, isEnd
+  Handler -> Handler: Buffer.from(base64)\npcm16ToFloat32()
+  Handler -> Handler: resampleFloat32()\n(24kHz → 16kHz)
+  Handler --> WSClient: ArrayBuffer\n(Float32 PCM binary)
+  WSClient -> Player: audioQueue.push()\n更新队列计数
+  alt !isPlaying
+    WSClient -> Player: 启动 playAudioQueue()
+  end
+end
+Handler -> Handler: 释放 AbortController
+
+== 智能播放调度 ==
+Player -> Player: playAudioQueue()\nisPlaying = true
+loop 队列处理
+  alt scheduledEndTime 未初始化
+    Player -> Player: scheduledEndTime =\naudioContext.currentTime
+  end
+  
+  loop 处理所有队列块
+    alt abortPlayback
+      Player -> Player: 跳出处理
+    end
+    Player -> Player: audioQueue.shift()
+    Player -> WebAudio: decodeAudioData()\n创建 AudioBuffer @ 16kHz
+    Player -> WebAudio: createBufferSource()
+    Player -> WebAudio: source.start(scheduledEndTime)
+    Player -> Player: scheduledEndTime +=\nbuffer.duration
+    Player -> Player: scheduledSources.push(source)
+  end
+  
+  alt abortPlayback
+    Player -> Player: 跳出循环
+  end
+  
+  Player -> Player: 等待剩余时间\n(scheduledEndTime - currentTime)
+  
+  alt 队列空 OR 已中止
+    Player -> Player: 退出循环
+  end
+end
+
+Player -> Player: isPlaying = false\nttsActive = false\n清理 scheduledSources
+Player -> WSClient: 更新 UI\n(完成或中断)
+
+== 语音中断处理 ==
+User -> WSClient: 用户在播放中说话
+WSClient -> WSClient: VAD 检测到 voice_start
+WSClient -> WSClient: interruptPlayback()
+WSClient -> WSClient: abortPlayback = true\naudioQueue.clear()
+loop 所有 scheduledSources
+  WSClient -> WebAudio: source.stop()
+end
+WSClient -> WSClient: scheduledEndTime = 0
+WSClient -> Handler: type: interrupt_tts\n{reason: 'user_speaking'}
+Handler -> Handler: interruptTts()\nttsEpoch++\nabortController.abort()
+Handler -> TtsMgr: 终止 TTS 流
+
+== 自动重连流程 ==
+Handler --> WSClient: onclose/onerror
+WSClient -> WSClient: interruptPlayback()\n静默清空队列
+WSClient -> WSClient: stopHeartbeat()
+alt !stopping
+  WSClient -> WSClient: scheduleReconnect()\nreconnectAttempts++
+  note right
+    **指数退避策略:**
+    • 第1次: 1s 延迟
+    • 第2次: 2s 延迟
+    • 第3次: 4s 延迟
+    • 第4次: 8s 延迟
+    • 第5次+: 10s 延迟 (最大)
+  end note
+  WSClient -> WSClient: 等待延迟
+  WSClient -> Handler: setupWebSocket()\n重新建立连接
+  Handler --> WSClient: onopen (静默)
+  WSClient -> WSClient: reconnectAttempts = 0
+  WSClient -> Handler: type: start\n(恢复会话)
+end
+
+== 心跳保活 ==
+loop 每5秒
+  WSClient -> Handler: type: heartbeat
+  Handler --> WSClient: type: heartbeat
+end
+
+note over Handler
+  **核心职责:**
+  • 管理 ASR 会话生命周期
+  • 转发音频流至 ASR
+  • 识别稳态后调度 LLM
+  • 调度 TTS 合成，epoch 跟踪
+  • 音频重采样 (24k→16k)
+  • TTS 队列管理与中断控制
+  • 心跳响应与错误处理
+  • 防重处理 (processedFinalKeys)
+  • AbortController 编排
+end note
+
+note over WSClient
+  **上行消息:**
+  • start: 初始化 {sampleRate, chunkMs}
+  • audio: 二进制 PCM 数据 (Int16)
+  • interrupt_tts: 仅中断播放
+  • interrupt: 结束 ASR + 中断 TTS
+  • heartbeat: 保活 ping
+  
+  **下行消息:**
+  • ready: WebSocket 就绪
+  • asr_ready: ASR 会话已建立
+  • transcript: 转写结果（含时间戳）
+  • ai_text: AI 回复文本
+  • ArrayBuffer: TTS 音频二进制流
+  • tts_interrupted: 服务端中断
+  • asr_closed: ASR 会话关闭
+  • error: 错误信息
+  
+  **特性:**
+  • 指数退避自动重连
+  • 基于 VAD 的播放中断
+  • 批量音频调度
+  • 静默错误恢复
+end note
+
+note over Worklet
+  **AudioWorklet 参数:**
+  • 输入采样率: 48000 Hz
+  • 目标采样率: 16000 Hz
+  • 降采样比: 3:1
+  • 分块大小: 40 ms = 640 samples
+  • 重采样: 线性采样
+  
+  **VAD 配置:**
+  • VAD 阈值: 0.01
+  • 中断窗口: 200 ms
+  • 稳定窗口: 400 ms
+  • 双窗口检测
+  
+  **降噪:**
+  • 自适应噪声门限: 0.005
+  • 噪声估计: 500ms, 10% 分位数
+  • 频谱减法
+  • 软衰减曲线
+  • 指数平滑 (α=0.95)
+end note
+
+note over TtsMgr
+  **TTS 音频处理:**
+  • 输入: base64 编码的 PCM16
+  • 解码: Buffer.from(base64)
+  • 转换: pcm16ToFloat32()
+  • 重采样: 动态采样率 → 16kHz
+    (线性插值)
+  • 输出: Float32Array
+  • 中断: AbortSignal 支持
+end note
+
+note over AsrMgr
+  **ASR 会话管理:**
+  • 连接状态跟踪
+  • 音频队列缓冲 (连接前)
+  • 消息解析与转发
+  • 转写去重
+  • 会话关闭与清理
+  • 错误传播到客户端
+end note
+
+note over Player
+  **播放调度器特性:**
+  • 预调度缓冲
+  • 批量源调度
+  • 无缝播放
+  • 即时中断支持
+  • 调度时间跟踪
+  • 源生命周期管理
+end note
+
+@enduml
